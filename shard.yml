@@ -1,0 +1,9 @@
+name: garnet-model
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+dependencies:
+  garnet-graphics:
+    path: ../graphics
+  garnet-animation:
+    path: ../animation

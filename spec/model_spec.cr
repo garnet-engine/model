@@ -1,0 +1,44 @@
+require "spec"
+require "../src/garnet-model"
+
+alias ModelFixture = Garnet::Model
+alias ModelMath = Garnet::Math
+alias ModelGraphics = Garnet::Graphics
+
+describe ModelFixture::Asset do
+  it "samples cubic tangents in seconds and blends local TRS poses before joint composition" do
+    asset = ModelFixture::Asset.new([ModelFixture::Node.new("joint", nil)])
+    times = [0.seconds, 2.seconds]
+    # In tangent, value, out tangent for each XYZ key.
+    data = [0_f32, 0_f32, 0_f32, 0_f32, 0_f32, 0_f32, 2_f32, 0_f32, 0_f32,
+            0_f32, 0_f32, 0_f32, 2_f32, 0_f32, 0_f32, 0_f32, 0_f32, 0_f32]
+    cubic = ModelFixture::Clip.new("arc", [ModelFixture::Channel.cubic_translation(0, times, data)])
+    a = asset.pose(1.second, clip: cubic)
+    a.joint_matrix(0)[0, 3].should eq(1.5_f32)
+    a.blend(asset.pose, 0.5_f32).joint_matrix(0)[0, 3].should eq(0.75_f32)
+  end
+
+  it "poses a shared skeleton for a selected mesh and exposes the same joint frame for attachments" do
+    vertices = ModelGraphics::Stream(Float32).new([0_f32, 0_f32, 0_f32, 1_f32, 0_f32, 0_f32, 0_f32, 1_f32, 0_f32])
+    mesh = ModelGraphics::Mesh3D.new(vertices, ModelGraphics::Stream(UInt32).new([0_u32, 1_u32, 2_u32]))
+    weights = ModelFixture::Weights.new([0_u32, 0_u32, 0_u32, 0_u32] * 3, [1_f32, 0_f32, 0_f32, 0_f32] * 3)
+    primitive = ModelFixture::Primitive.new(mesh, weights: weights)
+    asset = ModelFixture::Asset.new([
+      ModelFixture::Node.new("joint", nil),
+      ModelFixture::Node.new("body", nil, [primitive], skin: 0),
+      ModelFixture::Node.new("cape", nil, [primitive], skin: 0),
+    ], [ModelFixture::Skin.new([0], [ModelMath::Mat4.identity])])
+    move = ModelFixture::Channel.translation(0, [0.seconds, 1.second], [ModelMath::Vec3.new, ModelMath::Vec3.new(2_f32, 0_f32, 0_f32)])
+    pose = asset.pose(0.5.seconds, clip: ModelFixture::Clip.new("move", [move]))
+    pose.joint_matrix(0)[0, 3].should eq(1_f32)
+    selected = pose.draws(mesh_names: Set{"cape"}, gpu_skinning: false)
+    selected.size.should eq(1)
+    draw = selected.first
+    draw.mesh.positions.to_a.should eq([1_f32, 0_f32, 0_f32, 2_f32, 0_f32, 0_f32, 1_f32, 1_f32, 0_f32])
+    mesh.positions.to_a.should eq(vertices.to_a)
+    draw.mesh.indices.same?(mesh.indices).should be_true
+    gpu = pose.draws(mesh_names: Set{"cape"}).first
+    gpu.skin.not_nil!.packed_matrices[12].should eq(1_f32)
+    gpu.mesh.positions.same?(mesh.positions).should be_true
+  end
+end
