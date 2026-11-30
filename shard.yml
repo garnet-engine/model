@@ -4,6 +4,8 @@ crystal: ">= 1.19.1"
 license: MIT
 dependencies:
   garnet-graphics:
-    path: ../graphics
+    github: garnet-engine/graphics
+    branch: main
   garnet-animation:
-    path: ../animation
+    github: garnet-engine/animation
+    branch: main
