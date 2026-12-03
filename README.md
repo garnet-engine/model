@@ -45,3 +45,9 @@ compatible rigs by unique node name. Supply `nodes:` with explicit
 source-to-target indices where names differ.
 
 For manual publication and scheduled ECS playback, see the optional [model scene adapter](../model-scene/README.md).
+
+## Animation graphs, bone masks, root motion, and IK
+
+- **Masked blending:** `pose.blend(other, amount, asset.bone_mask({"arm_r" => 1.0_f32}))` blends selected joints independently.
+- **IK solvers (`Garnet::Model::IK`):** `IK.two_bone(pose, root, mid, effector, target, pole: ...)` for limbs, `IK.fabrik(pose, chain, target)` for arbitrary joint chains, and `IK.aim(pose, node, target)` for look-at / turret targeting.
+- **Graph playback (`Garnet::Model::GraphPlayer`):** evaluates a multi-layer `Garnet::Animation::AnimationGraph` (1D/2D blend spaces, state transitions, bone masks, events), extracts per-step `RootMotionDelta` while optionally stripping root translation from the pose, and applies IK constraints.

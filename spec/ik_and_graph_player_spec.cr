@@ -1,0 +1,117 @@
+require "spec"
+require "../src/garnet-model"
+
+private def make_chain_asset : Garnet::Model::Asset
+  # Four-node vertical chain: root(0) -> upper(1) -> lower(2) -> hand(3), each 1.0 unit along +Y.
+  # Plus a root-motion clip "walk" and an upper-body clip "wave".
+  nodes = [
+    Garnet::Model::Node.new("root", nil, transform: Garnet::Math::Transform3D.new(Garnet::Math::Vec3.new(0_f32, 0_f32, 0_f32))),
+    Garnet::Model::Node.new("upper", 0, transform: Garnet::Math::Transform3D.new(Garnet::Math::Vec3.new(0_f32, 1_f32, 0_f32))),
+    Garnet::Model::Node.new("lower", 1, transform: Garnet::Math::Transform3D.new(Garnet::Math::Vec3.new(0_f32, 1_f32, 0_f32))),
+    Garnet::Model::Node.new("hand", 2, transform: Garnet::Math::Transform3D.new(Garnet::Math::Vec3.new(0_f32, 1_f32, 0_f32))),
+  ]
+
+  idle_clip = Garnet::Model::Clip.new("idle", [
+    Garnet::Model::Channel.translation(0, [0.seconds, 1.second], [
+      Garnet::Math::Vec3.new(0_f32, 0_f32, 0_f32),
+      Garnet::Math::Vec3.new(0_f32, 0_f32, 0_f32),
+    ]),
+  ])
+
+  walk_clip = Garnet::Model::Clip.new("walk", [
+    Garnet::Model::Channel.translation(0, [0.seconds, 1.second], [
+      Garnet::Math::Vec3.new(0_f32, 0_f32, 0_f32),
+      Garnet::Math::Vec3.new(0_f32, 0_f32, 2_f32),
+    ]),
+  ])
+
+  run_clip = Garnet::Model::Clip.new("run", [
+    Garnet::Model::Channel.translation(0, [0.seconds, 1.second], [
+      Garnet::Math::Vec3.new(0_f32, 0_f32, 0_f32),
+      Garnet::Math::Vec3.new(0_f32, 0_f32, 6_f32),
+    ]),
+  ])
+
+  wave_clip = Garnet::Model::Clip.new("wave", [
+    Garnet::Model::Channel.translation(2, [0.seconds, 1.second], [
+      Garnet::Math::Vec3.new(0_f32, 1_f32, 0_f32),
+      Garnet::Math::Vec3.new(1_f32, 1_f32, 0_f32),
+    ]),
+  ])
+
+  Garnet::Model::Asset.new(nodes, clips: [idle_clip, walk_clip, run_clip, wave_clip])
+end
+
+describe Garnet::Model::IK do
+  it "solves analytic two-bone IK to the target with pole control and preserves bone lengths" do
+    asset = make_chain_asset
+    rest = asset.pose
+    target = Garnet::Math::Vec3.new(1.0_f32, 2.0_f32, 0.5_f32)
+    pole = Garnet::Math::Vec3.new(0.0_f32, 2.0_f32, 2.0_f32)
+
+    solved = Garnet::Model::IK.two_bone(rest, 1, 2, 3, target, pole: pole)
+    eff = solved.joint_position(3)
+    (eff - target).length.should be_close(0_f32, 0.02_f32)
+
+    # Bone segment lengths remain preserved.
+    (solved.joint_position(2) - solved.joint_position(1)).length.should be_close(1.0_f32, 0.01_f32)
+    (solved.joint_position(3) - solved.joint_position(2)).length.should be_close(1.0_f32, 0.01_f32)
+  end
+
+  it "solves FABRIK on a 4-joint chain and Aim IK on a single joint" do
+    asset = make_chain_asset
+    rest = asset.pose
+    target = Garnet::Math::Vec3.new(1.5_f32, 1.8_f32, 0.75_f32)
+
+    solved = Garnet::Model::IK.fabrik(rest, [0, 1, 2, 3], target, iterations: 16, tolerance: 0.001_f32)
+    (solved.joint_position(3) - target).length.should be_close(0_f32, 0.03_f32)
+
+    aim_target = Garnet::Math::Vec3.new(3.0_f32, 1.0_f32, 0.0_f32)
+    aimed = Garnet::Model::IK.aim(rest, 1, aim_target, forward: Garnet::Math::Vec3.new(0_f32, 0_f32, 1_f32))
+    rot = Garnet::Math::Quaternion.from_matrix(aimed.joint_matrix(1))
+    facing = rot.rotate(Garnet::Math::Vec3.new(0_f32, 0_f32, 1_f32))
+    facing.x.should be_close(1.0_f32, 0.01_f32)
+    facing.z.should be_close(0.0_f32, 0.01_f32)
+  end
+end
+
+describe Garnet::Model::GraphPlayer do
+  it "blends idle/walk/run via 1D blend space, fires footstep events, extracts root motion, masks layers, and applies IK" do
+    asset = make_chain_asset
+    blend = Garnet::Animation::BlendSpace1D.new("speed", [
+      Garnet::Animation::BlendSample1D.new("idle", 0.0),
+      Garnet::Animation::BlendSample1D.new("walk", 1.0),
+      Garnet::Animation::BlendSample1D.new("run", 2.0),
+    ])
+    base = Garnet::Animation::GraphLayer.new("base", "locomotion", [
+      Garnet::Animation::StateNode.new("locomotion", Garnet::Animation::StateMotion.blend_1d(blend),
+        [Garnet::Animation::ClipEvent.new(0.4, "footstep", "right")]),
+    ])
+    upper = Garnet::Animation::GraphLayer.new("upper", "wave", [
+      Garnet::Animation::StateNode.new("wave", Garnet::Animation::StateMotion.clip("wave")),
+    ], weight: 1.0_f32, mask: Garnet::Animation::BoneMask.new("arm", {"lower" => 1.0_f32}))
+
+    graph = Garnet::Animation::AnimationGraph.new([
+      Garnet::Animation::ParameterDef.new("speed", Garnet::Animation::ParameterKind::Float, default_float: 0.0),
+    ], [base, upper])
+
+    player = Garnet::Model::GraphPlayer.new(asset, graph, root_motion_node: 0)
+    # Speed 1.5 = 50% walk (z=2) + 50% run (z=6) => 4.0 units/sec root motion along +Z.
+    player.set_float("speed", 1.5)
+    events, motion = player.advance(0.5.seconds)
+
+    events.map(&.name).should eq(["footstep"])
+    motion.translation.z.should be_close(2.0_f32, 0.05_f32)
+
+    # Root translation is stripped from the rendered pose, while upper-body mask moves "lower".
+    pose = player.pose
+    pose.joint_position(0).z.should be_close(0.0_f32, 1e-4_f32)
+    pose.joint_position(2).x.should be_close(0.5_f32, 0.05_f32)
+
+    # Add two-bone IK and verify the effector tracks the target.
+    ik_target = Garnet::Math::Vec3.new(1.0_f32, 2.0_f32, 0.0_f32)
+    player.two_bone_ik << Garnet::Model::TwoBoneIKConstraint.new(1, 2, 3, ik_target)
+    ik_pose = player.pose
+    (ik_pose.joint_position(3) - ik_target).length.should be_close(0_f32, 0.03_f32)
+  end
+end
