@@ -133,6 +133,22 @@ module Garnet::Model
       @warnings
     end
 
+    # Index of the first node named *name*, or `nil`.
+    def node_index?(name : String) : Int32?
+      @nodes.index(&.name.==(name))
+    end
+
+    # Resolves bone names from a `Hash(String, Float32)` mask to node indices.
+    def bone_mask(weights : Hash(String, Float32)) : Hash(Int32, Float32)
+      result = {} of Int32 => Float32
+      @nodes.each_with_index do |node, index|
+        if (name = node.name) && (weight = weights[name]?)
+          result[index] = weight.clamp(0_f32, 1_f32)
+        end
+      end
+      result
+    end
+
     # Share tracks across compatible rigs whose node indices differ.
     def bind_clip(clip : Clip, *, from source : Asset, nodes : Hash(Int32, Int32) = {} of Int32 => Int32) : Clip
       source.validate_clip(clip)
@@ -241,6 +257,72 @@ module Garnet::Model
     def joint_matrix(node : Int32) : M::Mat4
       raise IndexError.new unless 0 <= node < @world.size
       @world[node]
+    end
+
+    def joint_position(node : Int32) : M::Vec3
+      matrix = joint_matrix(node)
+      M::Vec3.new(matrix[0, 3], matrix[1, 3], matrix[2, 3])
+    end
+
+    def local_transform(node : Int32) : M::Transform3D | M::Mat4
+      raise IndexError.new unless 0 <= node < @local.size
+      @local[node]
+    end
+
+    def node_count : Int32
+      @nodes.size
+    end
+
+    def node_parent(node : Int32) : Int32?
+      raise IndexError.new unless 0 <= node < @nodes.size
+      @nodes[node].parent
+    end
+
+    # Returns a new pose with *local* transforms replacing the current ones.
+    def with_local(local : Array(M::Transform3D | M::Mat4)) : self
+      raise ArgumentError.new("Local transform count must match node count") unless local.size == @nodes.size
+      self.class.new(@nodes, @skins, local, @morphs)
+    end
+
+    # Copies `#local_transform` array so callers such as IK solvers can adjust joints cleanly.
+    def copy_local : Array(M::Transform3D | M::Mat4)
+      @local.dup
+    end
+
+    # Blends *other* onto `self` with per-node *mask* weights (`amount * (mask[i]? || 0)`).
+    def blend(other : self, amount : Float32, mask : Hash(Int32, Float32)) : self
+      raise ArgumentError.new("Expected poses of the same model and blend amount in 0..1") unless @nodes.same?(other.@nodes) && 0 <= amount <= 1
+      return self if amount == 0 || mask.empty?
+      local = @local.map_with_index do |transform, index|
+        weight = (mask[index]? || 0_f32) * amount
+        if weight > 0_f32 && transform.is_a?(M::Transform3D)
+          next_value = other.@local[index].as(M::Transform3D)
+          M::Transform3D.new(
+            transform.position + (next_value.position - transform.position) * weight,
+            transform.orientation.slerp(next_value.orientation, weight),
+            transform.scale + (next_value.scale - transform.scale) * weight,
+          )
+        else
+          transform
+        end
+      end
+      self.class.new(@nodes, @skins, local, @morphs)
+    end
+
+    # Returns a copy of this pose with root translation zeroed on *root_node*
+    # (optionally preserving vertical Y height).
+    def strip_root_translation(root_node : Int32, *, keep_y : Bool = true) : self
+      raise IndexError.new unless 0 <= root_node < @local.size
+      transform = @local[root_node]
+      return self unless transform.is_a?(M::Transform3D)
+      local = @local.dup
+      pos = transform.position
+      local[root_node] = M::Transform3D.new(
+        M::Vec3.new(0_f32, keep_y ? pos.y : 0_f32, 0_f32),
+        transform.orientation,
+        transform.scale,
+      )
+      self.class.new(@nodes, @skins, local, @morphs)
     end
 
     def draws(transform : M::Mat4 = M::Mat4.identity, mesh_names : Set(String)? = nil, *, gpu_skinning = true) : Array(G::Draw3D)
