@@ -41,4 +41,32 @@ describe ModelFixture::Asset do
     gpu.skin.not_nil!.packed_matrices[12].should eq(1_f32)
     gpu.mesh.positions.same?(mesh.positions).should be_true
   end
+
+  it "keeps every UV set and vertex colours through CPU skinning and morphs" do
+    vertices = ModelGraphics::Stream(Float32).new([0_f32, 0_f32, 0_f32, 1_f32, 0_f32, 0_f32, 0_f32, 1_f32, 0_f32])
+    uv0 = ModelGraphics::Stream(Float32).new([0_f32, 0_f32, 1_f32, 0_f32, 0_f32, 1_f32])
+    uv1 = ModelGraphics::Stream(Float32).new([0.5_f32, 0.5_f32, 1_f32, 0.5_f32, 0.5_f32, 1_f32])
+    colors = ModelGraphics::Stream(Float32).new(Array.new(12, 0.5_f32))
+    mesh = ModelGraphics::Mesh3D.new(vertices, ModelGraphics::Stream(UInt32).new([0_u32, 1_u32, 2_u32]),
+      uvs: uv0, colors: colors, extra_uvs: [uv1])
+
+    lift = ModelGraphics::Stream(Float32).new([0_f32, 0_f32, 1_f32] * 3)
+    morph = ModelFixture::MorphSet.new(mesh, [ModelFixture::MorphTarget.new(lift)], [0.5_f32])
+    morphed = morph.default_mesh
+    morphed.positions.to_a[2].should eq(0.5_f32)
+    morphed.uv_set(1).should be(uv1)
+    morphed.colors.should be(colors)
+
+    weights = ModelFixture::Weights.new([0_u32, 0_u32, 0_u32, 0_u32] * 3, [1_f32, 0_f32, 0_f32, 0_f32] * 3)
+    asset = ModelFixture::Asset.new([
+      ModelFixture::Node.new("joint", nil),
+      ModelFixture::Node.new("body", nil, [ModelFixture::Primitive.new(mesh, weights: weights)], skin: 0),
+    ], [ModelFixture::Skin.new([0], [ModelMath::Mat4.identity])])
+    move = ModelFixture::Channel.translation(0, [0.seconds, 1.second], [ModelMath::Vec3.new, ModelMath::Vec3.new(2_f32, 0_f32, 0_f32)])
+    skinned = asset.pose(1.second, clip: ModelFixture::Clip.new("move", [move])).draws(gpu_skinning: false).first.mesh
+    skinned.positions.to_a.first.should eq(2_f32)
+    skinned.uvs.should be(uv0)
+    skinned.uv_set(1).should be(uv1)
+    skinned.colors.should be(colors)
+  end
 end
