@@ -12,7 +12,9 @@ Sample a model with `asset.pose(time, clip: clip, loop: true)`. A pose exposes
 `pose.draws(mesh_names: Set{"hat", "coat"})` to select named parts while
 gathering a consistent skeleton. Draws carry shared skin binding streams and
 the instance's palette. CPU skinning is available via `gpu_skinning: false`
-and is used for rigs above the shared GPU palette limit.
+and is used for rigs above the shared GPU palette limit. CPU-skinned and
+morphed meshes keep the source mesh's UV sets (including `extra_uvs`) and
+vertex colours.
 
 Publish these draws through `Scene::Components::Drawables3D` to use the same
 World hierarchy, projection and material system as procedural shapes.

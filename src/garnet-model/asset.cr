@@ -348,7 +348,7 @@ module Garnet::Model
               mesh = @deformed[{index, primitive_index}] ||= begin
                 deformed = weights.deform(mesh.positions, palette)
                 normals = mesh.normals.try { |data| weights.deform(data, normal_palette(palette), direction: true) }
-                G::Mesh3D.new(deformed, mesh.indices, uvs: mesh.uvs, normals: normals)
+                mesh.with_positions(deformed, normals)
               end
             end
           end

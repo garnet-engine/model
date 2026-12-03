@@ -41,8 +41,7 @@ module Garnet::Model
           normals.map_with_index! { |value, j| value + delta[j] * weight }
         end
       end
-      G::Mesh3D.new(G::Stream(Float32).new(positions), @base.indices, uvs: @base.uvs,
-        normals: normals.try { |values| G::Stream(Float32).new(values) })
+      @base.with_positions(G::Stream(Float32).new(positions), normals.try { |values| G::Stream(Float32).new(values) })
     end
   end
 end
