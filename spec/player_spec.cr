@@ -34,6 +34,18 @@ describe "skeletal clip playback" do
     player.advance(1.second)
     player.pose.joint_matrix(0)[0, 3].should eq(8_f32)
   end
+
+  it "advances the outgoing clip during live crossfades" do
+    asset, short, long = player_fixture
+    player = Garnet::Model::Player.new(asset)
+    player.play(short)
+    player.advance(0.5.seconds) # short is at x = 4
+    player.play(long, fade: 1.second, live_fade: true)
+    player.advance(0.5.seconds) # short advances to 1.0s (x = 8), long is at 0.5s (x = 22) => midpoint = 15
+    player.pose.joint_matrix(0)[0, 3].should be_close(15_f32, 1e-4_f32)
+    player.advance(0.5.seconds)
+    player.pose.joint_matrix(0)[0, 3].should be_close(24_f32, 1e-4_f32)
+  end
 end
 
 private def player_fixture

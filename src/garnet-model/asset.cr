@@ -294,24 +294,32 @@ module Garnet::Model
       raise ArgumentError.new("Expected poses of the same model and blend amount in 0..1") unless @nodes.same?(other.@nodes) && 0 <= amount <= 1
       return self if amount == 0 || mask.empty?
       local = @local.map_with_index do |transform, index|
-        weight = (mask[index]? || 0_f32) * amount
-        if weight > 0_f32 && transform.is_a?(M::Transform3D)
-          next_value = other.@local[index].as(M::Transform3D)
-          M::Transform3D.new(
-            transform.position + (next_value.position - transform.position) * weight,
-            transform.orientation.slerp(next_value.orientation, weight),
-            transform.scale + (next_value.scale - transform.scale) * weight,
-          )
-        else
-          transform
-        end
+        blend_local_transform(transform, other.@local[index], (mask[index]? || 0_f32) * amount)
       end
-      self.class.new(@nodes, @skins, local, @morphs)
+      morphs = blend_masked_morphs(other, amount, mask)
+      self.class.new(@nodes, @skins, local, morphs)
     end
 
-    # Returns a copy of this pose with root translation zeroed on *root_node*
-    # (optionally preserving vertical Y height).
-    def strip_root_translation(root_node : Int32, *, keep_y : Bool = true) : self
+    # Applies *additive* onto `self` relative to *reference* (typically the
+    # asset's rest pose): translation and scale deltas are added scaled by
+    # weight, and rotation applies `slerp(identity, ref.conjugate * add, weight)`.
+    # When *mask* is supplied, each node uses `amount * (mask[i]? || 0)`.
+    def blend_additive(additive : self, reference : self, amount : Float32, mask : Hash(Int32, Float32)? = nil) : self
+      unless @nodes.same?(additive.@nodes) && @nodes.same?(reference.@nodes) && 0 <= amount <= 1
+        raise ArgumentError.new("Expected poses of the same model and blend amount in 0..1")
+      end
+      return self if amount == 0 || (mask && mask.empty?)
+      local = @local.map_with_index do |transform, index|
+        weight = mask ? (mask[index]? || 0_f32) * amount : amount
+        blend_additive_transform(transform, additive.@local[index], reference.@local[index], weight)
+      end
+      morphs = blend_additive_morphs(additive, reference, amount, mask)
+      self.class.new(@nodes, @skins, local, morphs)
+    end
+
+    # Returns a copy of this pose with root translation (and optionally
+    # rotation) stripped on *root_node*.
+    def strip_root_motion(root_node : Int32, *, keep_y : Bool = true, strip_rotation : Bool = false) : self
       raise IndexError.new unless 0 <= root_node < @local.size
       transform = @local[root_node]
       return self unless transform.is_a?(M::Transform3D)
@@ -319,43 +327,144 @@ module Garnet::Model
       pos = transform.position
       local[root_node] = M::Transform3D.new(
         M::Vec3.new(0_f32, keep_y ? pos.y : 0_f32, 0_f32),
-        transform.orientation,
+        strip_rotation ? M::Quaternion.identity : transform.orientation,
         transform.scale,
       )
       self.class.new(@nodes, @skins, local, @morphs)
     end
 
-    def draws(transform : M::Mat4 = M::Mat4.identity, mesh_names : Set(String)? = nil, *, gpu_skinning = true) : Array(G::Draw3D)
+    # Returns a copy of this pose with root translation zeroed on *root_node*
+    # (optionally preserving vertical Y height).
+    def strip_root_translation(root_node : Int32, *, keep_y : Bool = true) : self
+      strip_root_motion(root_node, keep_y: keep_y, strip_rotation: false)
+    end
+
+    def draws(transform : M::Mat4 = M::Mat4.identity, mesh_names : Set(String)? = nil, *,
+              gpu_skinning : Bool = true, gpu_morphs : Bool = true) : Array(G::Draw3D)
       draws = [] of G::Draw3D
       @nodes.each_with_index do |node, index|
         palette = nil
         node.primitives.each_with_index do |primitive, primitive_index|
-          if mesh_names
-            name = primitive.name || node.name
-            next unless name && mesh_names.includes?(name)
-          end
-          mesh = primitive.mesh
-          if (morph = primitive.morph) && (morph_weights = @morphs[index]?)
-            mesh = @morphed[{index, primitive_index}] ||= morph.mesh(morph_weights)
-          end
-          gpu_pose = nil
-          if (skin = node.skin) && (weights = primitive.weights)
-            inverse = @world[index].inverse_affine_3d? || raise ArgumentError.new("Skinned node transform must be invertible")
-            palette ||= @skins[skin].palette(@world, inverse)
-            if gpu_skinning && palette.size <= G::SkinPose3D::MAX_JOINTS
-              gpu_pose = G::SkinPose3D.new(weights.binding, palette)
-            else
-              mesh = @deformed[{index, primitive_index}] ||= begin
-                deformed = weights.deform(mesh.positions, palette)
-                normals = mesh.normals.try { |data| weights.deform(data, normal_palette(palette), direction: true) }
-                mesh.with_positions(deformed, normals)
-              end
-            end
-          end
-          draws << G::Draw3D.new(mesh, transform * @world[index], material: primitive.material, skin: gpu_pose)
+          next unless primitive_selected?(node, primitive, mesh_names)
+          palette ||= node_skin_palette(node, index) if primitive.weights
+          draws << build_primitive_draw(primitive, index, primitive_index, transform * @world[index],
+            palette, gpu_skinning, gpu_morphs)
         end
       end
       draws
+    end
+
+    private def primitive_selected?(node : Node, primitive : Primitive, mesh_names : Set(String)?) : Bool
+      return true unless mesh_names
+      name = primitive.name || node.name
+      !!(name && mesh_names.includes?(name))
+    end
+
+    private def node_skin_palette(node : Node, index : Int32) : Array(M::Mat4)?
+      skin = node.skin || return nil
+      inverse = @world[index].inverse_affine_3d? || raise ArgumentError.new("Skinned node transform must be invertible")
+      @skins[skin].palette(@world, inverse)
+    end
+
+    private def build_primitive_draw(primitive : Primitive, index : Int32, primitive_index : Int32,
+                                     world_transform : M::Mat4, palette : Array(M::Mat4)?,
+                                     gpu_skinning : Bool, gpu_morphs : Bool) : G::Draw3D
+      gpu_pose, cpu_skinning = resolve_skinning(primitive.weights, palette, gpu_skinning)
+      mesh, draw_morph_weights = resolve_morph(primitive, index, primitive_index, gpu_morphs && !cpu_skinning)
+      if cpu_skinning && (weights = primitive.weights) && palette
+        mesh = deform_cpu_skin(mesh, weights, palette, index, primitive_index)
+      end
+      G::Draw3D.new(mesh, world_transform, material: primitive.material, skin: gpu_pose, morph_weights: draw_morph_weights)
+    end
+
+    private def resolve_skinning(weights : Weights?, palette : Array(M::Mat4)?, gpu_skinning : Bool) : Tuple(G::SkinPose3D?, Bool)
+      return {nil, false} unless weights && palette
+      if gpu_skinning && palette.size <= G::SkinPose3D::MAX_JOINTS
+        {G::SkinPose3D.new(weights.binding, palette), false}
+      else
+        {nil, true}
+      end
+    end
+
+    private def resolve_morph(primitive : Primitive, index : Int32, primitive_index : Int32,
+                              use_gpu_morphs : Bool) : Tuple(G::Mesh3D, Array(Float32)?)
+      morph = primitive.morph || return {primitive.mesh, nil}
+      active_weights = @morphs[index]?
+      if use_gpu_morphs && (gm = morph.gpu_mesh)
+        {gm, active_weights || morph.defaults.to_a}
+      elsif active_weights
+        {@morphed[{index, primitive_index}] ||= morph.mesh(active_weights), nil}
+      else
+        {primitive.mesh, nil}
+      end
+    end
+
+    private def deform_cpu_skin(mesh : G::Mesh3D, weights : Weights, palette : Array(M::Mat4),
+                                index : Int32, primitive_index : Int32) : G::Mesh3D
+      @deformed[{index, primitive_index}] ||= begin
+        deformed = weights.deform(mesh.positions, palette)
+        normals = mesh.normals.try { |data| weights.deform(data, normal_palette(palette), direction: true) }
+        mesh.with_positions(deformed, normals)
+      end
+    end
+
+    private def blend_local_transform(transform : M::Transform3D | M::Mat4, target : M::Transform3D | M::Mat4,
+                                      weight : Float32) : M::Transform3D | M::Mat4
+      return transform unless weight > 0_f32 && transform.is_a?(M::Transform3D)
+      next_value = target.as(M::Transform3D)
+      M::Transform3D.new(
+        transform.position + (next_value.position - transform.position) * weight,
+        transform.orientation.slerp(next_value.orientation, weight),
+        transform.scale + (next_value.scale - transform.scale) * weight,
+      )
+    end
+
+    private def blend_masked_morphs(other : self, amount : Float32, mask : Hash(Int32, Float32)) : Hash(Int32, Array(Float32))
+      morphs = {} of Int32 => Array(Float32)
+      (@morphs.keys | other.@morphs.keys).each do |node|
+        weight = (mask[node]? || 0_f32) * amount
+        if weight > 0_f32
+          defaults = @nodes[node].primitives.first.morph.not_nil!.defaults
+          from = @morphs[node]? || defaults.to_a
+          to = other.@morphs[node]? || defaults.to_a
+          morphs[node] = from.map_with_index { |val, idx| val + (to[idx] - val) * weight }
+        elsif existing = @morphs[node]?
+          morphs[node] = existing
+        end
+      end
+      morphs
+    end
+
+    private def blend_additive_transform(transform : M::Transform3D | M::Mat4, add_raw : M::Transform3D | M::Mat4,
+                                         ref_raw : M::Transform3D | M::Mat4, weight : Float32) : M::Transform3D | M::Mat4
+      return transform unless weight > 0_f32 && transform.is_a?(M::Transform3D)
+      add_val = add_raw.as(M::Transform3D)
+      ref_val = ref_raw.as(M::Transform3D)
+      delta_pos = add_val.position - ref_val.position
+      delta_rot = ref_val.orientation.conjugate * add_val.orientation
+      delta_scale = add_val.scale - ref_val.scale
+      M::Transform3D.new(
+        transform.position + delta_pos * weight,
+        transform.orientation * M::Quaternion.identity.slerp(delta_rot, weight),
+        transform.scale + delta_scale * weight,
+      )
+    end
+
+    private def blend_additive_morphs(additive : self, reference : self, amount : Float32,
+                                      mask : Hash(Int32, Float32)?) : Hash(Int32, Array(Float32))
+      morphs = {} of Int32 => Array(Float32)
+      (@morphs.keys | additive.@morphs.keys).each do |node|
+        weight = mask ? (mask[node]? || 0_f32) * amount : amount
+        if weight > 0_f32 && (add_w = additive.@morphs[node]?)
+          defaults = @nodes[node].primitives.first.morph.not_nil!.defaults
+          base_w = @morphs[node]? || defaults.to_a
+          ref_w = reference.@morphs[node]? || defaults.to_a
+          morphs[node] = base_w.map_with_index { |val, idx| val + (add_w[idx] - ref_w[idx]) * weight }
+        elsif existing = @morphs[node]?
+          morphs[node] = existing
+        end
+      end
+      morphs
     end
 
     private def normal_palette(palette : Array(M::Mat4)) : Array(M::Mat4)

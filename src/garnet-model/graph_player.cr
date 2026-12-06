@@ -25,6 +25,7 @@ module Garnet::Model
     property? paused : Bool = false
     property root_motion_node : Int32? = nil
     property? strip_root_translation : Bool = true
+    property? strip_root_rotation : Bool = false
     property? keep_root_y : Bool = true
     getter two_bone_ik = [] of TwoBoneIKConstraint
     getter fabrik_ik = [] of FabrikIKConstraint
@@ -32,6 +33,10 @@ module Garnet::Model
     getter last_root_motion : RootMotionDelta = RootMotionDelta.new
 
     @clips_by_name : Hash(String, Clip)
+    @rest_pose : Pose
+    @cached_raw_pose : Pose? = nil
+    @prev_base_state : String? = nil
+    @prev_samples : Hash(String, Float64) = {} of String => Float64
     @prev_root_pos : M::Vec3? = nil
     @prev_root_rot : M::Quaternion? = nil
 
@@ -45,24 +50,29 @@ module Garnet::Model
           durations[name] = clip.duration.total_seconds
         end
       end
+      @rest_pose = @asset.pose
       @evaluator = Animation::GraphEvaluator.new(@graph, durations)
       seed_root_motion
     end
 
     def set_float(name : String, value : Float64) : Nil
       @evaluator.set_float(name, value)
+      @cached_raw_pose = nil
     end
 
     def set_bool(name : String, value : Bool) : Nil
       @evaluator.set_bool(name, value)
+      @cached_raw_pose = nil
     end
 
     def set_int(name : String, value : Int32) : Nil
       @evaluator.set_int(name, value)
+      @cached_raw_pose = nil
     end
 
     def fire_trigger(name : String) : Nil
       @evaluator.fire_trigger(name)
+      @cached_raw_pose = nil
     end
 
     def current_state(layer : String) : String
@@ -73,28 +83,42 @@ module Garnet::Model
     def advance(delta : Time::Span) : Tuple(Array(Animation::FiredEvent), RootMotionDelta)
       return {[] of Animation::FiredEvent, RootMotionDelta.new} if @paused
       events = @evaluator.advance(delta)
-      @last_root_motion = compute_root_motion
+      evals = @evaluator.evaluate
+      raw = evaluate_raw_pose(evals)
+      @cached_raw_pose = raw
+      @last_root_motion = compute_root_motion(evals, raw, delta)
       {events, @last_root_motion}
     end
 
     # Evaluates the blended, masked, root-motion-stripped, IK-solved pose.
     def pose : Pose
-      current = evaluate_raw_pose
-      if (root_idx = @root_motion_node) && @strip_root_translation
-        current = current.strip_root_translation(root_idx, keep_y: @keep_root_y)
+      current = @cached_raw_pose || (@cached_raw_pose = evaluate_raw_pose(@evaluator.evaluate))
+      if (root_idx = @root_motion_node) && (@strip_root_translation || @strip_root_rotation)
+        if @strip_root_translation
+          current = current.strip_root_motion(root_idx, keep_y: @keep_root_y, strip_rotation: @strip_root_rotation)
+        elsif @strip_root_rotation
+          trs = current.local_transform(root_idx)
+          if trs.is_a?(M::Transform3D)
+            local = current.copy_local
+            local[root_idx] = M::Transform3D.new(trs.position, M::Quaternion.identity, trs.scale)
+            current = current.with_local(local)
+          end
+        end
       end
       apply_ik(current)
     end
 
-    private def evaluate_raw_pose : Pose
-      evals = @evaluator.evaluate
-      return @asset.pose if evals.empty?
+    private def evaluate_raw_pose(evals : Array(Animation::LayerEvaluation)) : Pose
+      return @rest_pose if evals.empty?
 
       result = sample_layer(evals.first)
       evals[1..].each do |layer_eval|
         next if layer_eval.weight <= 0_f32
         layer_pose = sample_layer(layer_eval)
-        if mask = layer_eval.mask
+        if layer_eval.additive
+          resolved_mask = layer_eval.mask.try { |mask| @asset.bone_mask(mask.weights) }
+          result = result.blend_additive(layer_pose, @rest_pose, layer_eval.weight, resolved_mask)
+        elsif mask = layer_eval.mask
           resolved_mask = @asset.bone_mask(mask.weights)
           result = result.blend(layer_pose, layer_eval.weight, resolved_mask)
         else
@@ -153,24 +177,99 @@ module Garnet::Model
 
     private def seed_root_motion : Nil
       root_idx = @root_motion_node || return
-      trs = evaluate_raw_pose.local_transform(root_idx)
+      evals = @evaluator.evaluate
+      raw = evaluate_raw_pose(evals)
+      @cached_raw_pose = raw
+      record_base_samples(evals)
+      trs = raw.local_transform(root_idx)
       return unless trs.is_a?(M::Transform3D)
       @prev_root_pos = trs.position
       @prev_root_rot = trs.orientation
     end
 
-    private def compute_root_motion : RootMotionDelta
+    private def record_base_samples(evals : Array(Animation::LayerEvaluation)) : Nil
+      @prev_samples.clear
+      if base = evals.first?
+        @prev_base_state = base.state
+        base.to_samples.each { |sample| @prev_samples[sample.clip] = sample.time }
+      else
+        @prev_base_state = nil
+      end
+    end
+
+    private def loop_wrapped?(base : Animation::LayerEvaluation?, delta : Time::Span) : Bool
+      return false unless base && delta > Time::Span.zero && base.state == @prev_base_state
+      base.to_samples.any? do |sample|
+        prev_t = @prev_samples[sample.clip]?
+        sample.looping && prev_t && sample.time < prev_t
+      end
+    end
+
+    private def compute_root_motion(evals : Array(Animation::LayerEvaluation), raw : Pose, delta : Time::Span) : RootMotionDelta
       root_idx = @root_motion_node || return RootMotionDelta.new
-      trs = evaluate_raw_pose.local_transform(root_idx)
+      trs = raw.local_transform(root_idx)
       return RootMotionDelta.new unless trs.is_a?(M::Transform3D)
       prev_pos = @prev_root_pos
       prev_rot = @prev_root_rot
       @prev_root_pos = trs.position
       @prev_root_rot = trs.orientation
-      return RootMotionDelta.new unless prev_pos && prev_rot
-      delta_pos = trs.position - prev_pos
-      delta_rot = trs.orientation * prev_rot.conjugate
-      RootMotionDelta.new(delta_pos, delta_rot)
+
+      base = evals.first?
+      result = if loop_wrapped?(base, delta) && base
+                 integrate_wrapped_root_motion(root_idx, base)
+               elsif prev_pos && prev_rot
+                 RootMotionDelta.new(trs.position - prev_pos, trs.orientation * prev_rot.conjugate)
+               else
+                 RootMotionDelta.new
+               end
+      record_base_samples(evals)
+      result
+    end
+
+    # Integrates root translation & rotation across a looping clip wrap
+    # (`[prev_time..duration] + [0..curr_time]`) so looping locomotion never
+    # produces a negative teleport spike.
+    private def integrate_wrapped_root_motion(root_idx : Int32, base : Animation::LayerEvaluation) : RootMotionDelta
+      total_weight = 0_f32
+      delta_pos = M::Vec3.new
+      delta_rot = M::Quaternion.identity
+
+      base.to_samples.each do |sample|
+        next if sample.weight <= 0_f32
+        clip = @clips_by_name[sample.clip]?
+        next unless clip
+        prev_t = @prev_samples[sample.clip]?
+        next unless prev_t
+        dur = clip.duration.total_seconds
+        next if dur <= 0.0
+
+        prev_trs = @asset.pose(prev_t.seconds, clip: clip, loop: false).local_transform(root_idx)
+        curr_trs = @asset.pose(sample.time.seconds, clip: clip, loop: false).local_transform(root_idx)
+        next unless prev_trs.is_a?(M::Transform3D) && curr_trs.is_a?(M::Transform3D)
+
+        if sample.looping && sample.time < prev_t
+          start_trs = @asset.pose(Time::Span.zero, clip: clip, loop: false).local_transform(root_idx)
+          end_trs = @asset.pose(clip.duration, clip: clip, loop: false).local_transform(root_idx)
+          next unless start_trs.is_a?(M::Transform3D) && end_trs.is_a?(M::Transform3D)
+          sample_pos = (end_trs.position - prev_trs.position) + (curr_trs.position - start_trs.position)
+          sample_rot = (end_trs.orientation * prev_trs.orientation.conjugate) *
+                       (curr_trs.orientation * start_trs.orientation.conjugate)
+        else
+          sample_pos = curr_trs.position - prev_trs.position
+          sample_rot = curr_trs.orientation * prev_trs.orientation.conjugate
+        end
+
+        delta_pos = delta_pos + sample_pos * sample.weight
+        if total_weight == 0_f32
+          delta_rot = sample_rot
+        else
+          delta_rot = delta_rot.slerp(sample_rot, sample.weight / (total_weight + sample.weight))
+        end
+        total_weight += sample.weight
+      end
+
+      return RootMotionDelta.new if total_weight <= 0_f32
+      RootMotionDelta.new(delta_pos * (1_f32 / total_weight), delta_rot)
     end
   end
 end
