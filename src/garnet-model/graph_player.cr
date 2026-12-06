@@ -235,41 +235,38 @@ module Garnet::Model
       delta_rot = M::Quaternion.identity
 
       base.to_samples.each do |sample|
-        next if sample.weight <= 0_f32
-        clip = @clips_by_name[sample.clip]?
-        next unless clip
-        prev_t = @prev_samples[sample.clip]?
-        next unless prev_t
-        dur = clip.duration.total_seconds
-        next if dur <= 0.0
-
-        prev_trs = @asset.pose(prev_t.seconds, clip: clip, loop: false).local_transform(root_idx)
-        curr_trs = @asset.pose(sample.time.seconds, clip: clip, loop: false).local_transform(root_idx)
-        next unless prev_trs.is_a?(M::Transform3D) && curr_trs.is_a?(M::Transform3D)
-
-        if sample.looping && sample.time < prev_t
-          start_trs = @asset.pose(Time::Span.zero, clip: clip, loop: false).local_transform(root_idx)
-          end_trs = @asset.pose(clip.duration, clip: clip, loop: false).local_transform(root_idx)
-          next unless start_trs.is_a?(M::Transform3D) && end_trs.is_a?(M::Transform3D)
-          sample_pos = (end_trs.position - prev_trs.position) + (curr_trs.position - start_trs.position)
-          sample_rot = (end_trs.orientation * prev_trs.orientation.conjugate) *
-                       (curr_trs.orientation * start_trs.orientation.conjugate)
-        else
-          sample_pos = curr_trs.position - prev_trs.position
-          sample_rot = curr_trs.orientation * prev_trs.orientation.conjugate
-        end
-
+        delta = sample_root_motion_delta(root_idx, sample) || next
+        sample_pos, sample_rot = delta
         delta_pos = delta_pos + sample_pos * sample.weight
-        if total_weight == 0_f32
-          delta_rot = sample_rot
-        else
-          delta_rot = delta_rot.slerp(sample_rot, sample.weight / (total_weight + sample.weight))
-        end
+        delta_rot = total_weight == 0_f32 ? sample_rot : delta_rot.slerp(sample_rot, sample.weight / (total_weight + sample.weight))
         total_weight += sample.weight
       end
 
       return RootMotionDelta.new if total_weight <= 0_f32
       RootMotionDelta.new(delta_pos * (1_f32 / total_weight), delta_rot)
+    end
+
+    private def sample_root_motion_delta(root_idx : Int32, sample : Animation::ClipSample) : Tuple(M::Vec3, M::Quaternion)?
+      return if sample.weight <= 0_f32
+      clip = @clips_by_name[sample.clip]? || return
+      prev_t = @prev_samples[sample.clip]? || return
+      return if clip.duration.total_seconds <= 0.0
+
+      prev_trs = @asset.pose(prev_t.seconds, clip: clip, loop: false).local_transform(root_idx)
+      curr_trs = @asset.pose(sample.time.seconds, clip: clip, loop: false).local_transform(root_idx)
+      return unless prev_trs.is_a?(M::Transform3D) && curr_trs.is_a?(M::Transform3D)
+
+      if sample.looping && sample.time < prev_t
+        start_trs = @asset.pose(Time::Span.zero, clip: clip, loop: false).local_transform(root_idx)
+        end_trs = @asset.pose(clip.duration, clip: clip, loop: false).local_transform(root_idx)
+        return unless start_trs.is_a?(M::Transform3D) && end_trs.is_a?(M::Transform3D)
+        pos = (end_trs.position - prev_trs.position) + (curr_trs.position - start_trs.position)
+        rot = (end_trs.orientation * prev_trs.orientation.conjugate) *
+              (curr_trs.orientation * start_trs.orientation.conjugate)
+        {pos, rot}
+      else
+        {curr_trs.position - prev_trs.position, curr_trs.orientation * prev_trs.orientation.conjugate}
+      end
     end
   end
 end

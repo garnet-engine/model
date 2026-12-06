@@ -361,7 +361,7 @@ module Garnet::Model
     end
 
     private def node_skin_palette(node : Node, index : Int32) : Array(M::Mat4)?
-      skin = node.skin || return nil
+      skin = node.skin || return
       inverse = @world[index].inverse_affine_3d? || raise ArgumentError.new("Skinned node transform must be invertible")
       @skins[skin].palette(@world, inverse)
     end
