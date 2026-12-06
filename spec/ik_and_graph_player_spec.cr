@@ -114,4 +114,70 @@ describe Garnet::Model::GraphPlayer do
     ik_pose = player.pose
     (ik_pose.joint_position(3) - ik_target).length.should be_close(0_f32, 0.03_f32)
   end
+
+  it "integrates looping root motion across clip wrap without negative teleport spikes" do
+    asset = make_chain_asset
+    blend = Garnet::Animation::BlendSpace1D.new("speed", [
+      Garnet::Animation::BlendSample1D.new("walk", 1.0),
+      Garnet::Animation::BlendSample1D.new("run", 2.0),
+    ])
+    base = Garnet::Animation::GraphLayer.new("base", "locomotion", [
+      Garnet::Animation::StateNode.new("locomotion", Garnet::Animation::StateMotion.blend_1d(blend)),
+    ])
+    graph = Garnet::Animation::AnimationGraph.new([
+      Garnet::Animation::ParameterDef.new("speed", Garnet::Animation::ParameterKind::Float, default_float: 1.5),
+    ], [base])
+
+    player = Garnet::Model::GraphPlayer.new(asset, graph, root_motion_node: 0)
+    _, first = player.advance(0.6.seconds)
+    first.translation.z.should be_close(2.4_f32, 0.05_f32)
+
+    # Second step crosses the 1.0s loop boundary (0.6 -> 1.2 => wrapped to 0.2).
+    # Must still yield +2.4 forward, not -1.6 backward!
+    _, wrapped = player.advance(0.6.seconds)
+    wrapped.translation.z.should be_close(2.4_f32, 0.05_f32)
+  end
+
+  it "applies additive layers relative to rest pose instead of overwriting the base layer" do
+    asset = make_chain_asset
+    base = Garnet::Animation::GraphLayer.new("base", "walk", [
+      Garnet::Animation::StateNode.new("walk", Garnet::Animation::StateMotion.clip("walk")),
+    ])
+    # "wave" translates node 2 from (0,1,0) to (1,1,0) over 1s; rest is (0,1,0).
+    # With additive: true and weight 0.5 at t=1.0, node 2 gets +0.5 X on top of base!
+    additive = Garnet::Animation::GraphLayer.new("add", "wave", [
+      Garnet::Animation::StateNode.new("wave", Garnet::Animation::StateMotion.clip("wave")),
+    ], weight: 0.5_f32, additive: true)
+
+    graph = Garnet::Animation::AnimationGraph.new([] of Garnet::Animation::ParameterDef, [base, additive])
+    player = Garnet::Model::GraphPlayer.new(asset, graph)
+    player.advance(0.5.seconds)
+    pose = player.pose
+
+    # Base walk moves root to z = 1.0; additive wave must preserve z = 1.0 and add x = 0.25 on node 2.
+    pose.joint_position(0).z.should be_close(1.0_f32, 0.02_f32)
+    pose.joint_position(2).z.should be_close(1.0_f32, 0.02_f32)
+    pose.joint_position(2).x.should be_close(0.25_f32, 0.02_f32)
+  end
+
+  it "strips root rotation when strip_root_rotation is enabled" do
+    nodes = [Garnet::Model::Node.new("root", nil, transform: Garnet::Math::Transform3D.new)]
+    yaw_90 = Garnet::Math::Quaternion.axis_angle(Garnet::Math::Vec3.new(0_f32, 1_f32, 0_f32), Math::PI.to_f32 / 2_f32)
+    turn_clip = Garnet::Model::Clip.new("turn", [
+      Garnet::Model::Channel.rotation(0, [0.seconds, 1.second], [Garnet::Math::Quaternion.identity, yaw_90]),
+    ])
+    asset = Garnet::Model::Asset.new(nodes, clips: [turn_clip])
+    base = Garnet::Animation::GraphLayer.new("base", "turn", [
+      Garnet::Animation::StateNode.new("turn", Garnet::Animation::StateMotion.clip("turn")),
+    ])
+    graph = Garnet::Animation::AnimationGraph.new([] of Garnet::Animation::ParameterDef, [base])
+
+    player = Garnet::Model::GraphPlayer.new(asset, graph, root_motion_node: 0)
+    player.strip_root_rotation = true
+    _, motion = player.advance(0.5.seconds)
+    motion.rotation.w.should be < 0.99_f32
+
+    local = player.pose.local_transform(0).as(Garnet::Math::Transform3D)
+    local.orientation.w.should be_close(1.0_f32, 1e-4_f32)
+  end
 end

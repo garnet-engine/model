@@ -1,10 +1,15 @@
 module Garnet::Model
   record MorphTarget, positions : G::Stream(Float32)? = nil, normals : G::Stream(Float32)? = nil
 
-  # Retains the base mesh and additive deltas. Default weights are baked once.
+  # Retains the base mesh and additive deltas. Default weights are baked once,
+  # and a GPU morph-target `Mesh3D` is built lazily when target count fits
+  # `Graphics::Mesh3D::MAX_MORPH_TARGETS`.
   class MorphSet
+    getter base : G::Mesh3D
     getter default_mesh : G::Mesh3D
     getter defaults : G::Stream(Float32)
+    @gpu_mesh : G::Mesh3D?
+    @gpu_mesh_built = false
 
     def initialize(@base : G::Mesh3D, targets : Enumerable(MorphTarget), weights : Indexable(Float32))
       @targets = targets.to_a.dup
@@ -20,6 +25,27 @@ module Garnet::Model
 
     def size : Int32
       @targets.size
+    end
+
+    # Returns a `Graphics::Mesh3D` carrying `Graphics::MorphTarget3D` streams
+    # for GPU vertex-shader morphing, or `nil` when `@targets` is empty or
+    # exceeds `Graphics::Mesh3D::MAX_MORPH_TARGETS`.
+    def gpu_mesh : G::Mesh3D?
+      return @gpu_mesh if @gpu_mesh_built
+      @gpu_mesh_built = true
+      return if @targets.empty? || @targets.size > G::Mesh3D::MAX_MORPH_TARGETS
+      zero_positions : G::Stream(Float32)? = nil
+      gpu_targets = @targets.map do |target|
+        pos = target.positions || (zero_positions ||= G::Stream(Float32).new(Array(Float32).new(@base.positions.size, 0_f32)))
+        G::MorphTarget3D.new(pos, target.normals)
+      end
+      @gpu_mesh = G::Mesh3D.new(
+        @base.positions, @base.indices,
+        @base.uvs, @base.normals, @base.colors,
+        extra_uvs: @base.extra_uvs,
+        tangents: @base.tangents,
+        morph_targets: gpu_targets,
+      )
     end
 
     protected def mesh(weights : Indexable(Float32)) : G::Mesh3D

@@ -69,4 +69,23 @@ describe ModelFixture::Asset do
     skinned.uv_set(1).should be(uv1)
     skinned.colors.should be(colors)
   end
+
+  it "emits GPU morph target weights by default and supports CPU morph fallback" do
+    vertices = ModelGraphics::Stream(Float32).new([0_f32, 0_f32, 0_f32, 1_f32, 0_f32, 0_f32, 0_f32, 1_f32, 0_f32])
+    mesh = ModelGraphics::Mesh3D.new(vertices, ModelGraphics::Stream(UInt32).new([0_u32, 1_u32, 2_u32]))
+    delta = ModelGraphics::Stream(Float32).new([0_f32, 0_f32, 2_f32] * 3)
+    morph = ModelFixture::MorphSet.new(mesh, [ModelFixture::MorphTarget.new(delta)], [0.25_f32])
+    asset = ModelFixture::Asset.new([ModelFixture::Node.new("face", nil, [ModelFixture::Primitive.new(mesh, morph: morph)])])
+    clip = ModelFixture::Clip.new("smile", [ModelFixture::Channel.weights(0, [0.seconds, 1.second], [0_f32, 1_f32], 1)])
+
+    pose = asset.pose(0.5.seconds, clip: clip)
+    gpu_draw = pose.draws.first
+    gpu_draw.morph_weights.should eq([0.5_f32])
+    gpu_draw.mesh.morph_targets.size.should eq(1)
+    gpu_draw.mesh.positions.same?(mesh.positions).should be_true
+
+    cpu_draw = pose.draws(gpu_morphs: false).first
+    cpu_draw.morph_weights.should be_nil
+    cpu_draw.mesh.positions.to_a[2].should be_close(1.0_f32, 1e-5_f32)
+  end
 end

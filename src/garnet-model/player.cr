@@ -6,6 +6,9 @@ module Garnet::Model
     getter time : Time::Span = Time::Span.zero
     getter? looping = false
     @outgoing : Pose?
+    @outgoing_clip : Clip?
+    @outgoing_time = Time::Span.zero
+    @outgoing_looping = false
     @fade_elapsed = Time::Span.zero
     @fade_duration = Time::Span.zero
 
@@ -16,17 +19,26 @@ module Garnet::Model
     end
 
     # Starts the asset clip named *name*. Raises `ArgumentError` if there is none.
-    def play(name : String, *, loop : Bool = false, fade : Time::Span = Time::Span.zero) : Nil
+    def play(name : String, *, loop : Bool = false, fade : Time::Span = Time::Span.zero, live_fade : Bool = false) : Nil
       clip = asset.clips.find { |candidate| candidate.name == name } || raise ArgumentError.new("No clip named #{name}")
-      play(clip, loop: loop, fade: fade)
+      play(clip, loop: loop, fade: fade, live_fade: live_fade)
     end
 
     # Starts *clip* from zero. Plays once unless *loop* is true. With *fade*,
-    # crossfades from the current pose over that duration.
-    def play(clip : Clip, *, loop : Bool = false, fade : Time::Span = Time::Span.zero) : Nil
+    # crossfades from the current pose over that duration. Set *live_fade* to
+    # `true` to keep advancing the outgoing clip while fading out.
+    def play(clip : Clip, *, loop : Bool = false, fade : Time::Span = Time::Span.zero, live_fade : Bool = false) : Nil
       raise ArgumentError.new("Clip fade cannot be negative") if fade < Time::Span.zero
       asset.validate_clip(clip)
-      @outgoing = fade > Time::Span.zero ? pose : nil
+      if fade > Time::Span.zero && live_fade && @clip && @outgoing.nil? && @outgoing_clip.nil?
+        @outgoing = nil
+        @outgoing_clip = @clip
+        @outgoing_time = @time
+        @outgoing_looping = @looping
+      else
+        @outgoing = fade > Time::Span.zero ? pose : nil
+        @outgoing_clip = nil
+      end
       @fade_duration = fade
       @fade_elapsed = Time::Span.zero
       @clip = clip
@@ -62,15 +74,25 @@ module Garnet::Model
 
       @time = place(@time + delta) if clip
 
-      if @outgoing
+      if @outgoing || @outgoing_clip
+        if out_clip = @outgoing_clip
+          @outgoing_time = place_for(@outgoing_time + delta, out_clip, @outgoing_looping)
+        end
         @fade_elapsed += delta
-        @outgoing = nil if @fade_elapsed >= @fade_duration
+        if @fade_elapsed >= @fade_duration
+          @outgoing = nil
+          @outgoing_clip = nil
+        end
       end
     end
 
     private def place(time : Time::Span) : Time::Span
       active = clip || return time
-      if looping? && active.duration > Time::Span.zero
+      place_for(time, active, looping?)
+    end
+
+    private def place_for(time : Time::Span, active : Clip, is_looping : Bool) : Time::Span
+      if is_looping && active.duration > Time::Span.zero
         (time.total_nanoseconds.to_i128 % active.duration.total_nanoseconds.to_i128).nanoseconds
       else
         {time, active.duration}.min
@@ -80,7 +102,7 @@ module Garnet::Model
     # Reports whether a non-looping clip reached its end and any fade completed.
     def finished? : Bool
       if active = clip
-        !looping? && @time >= active.duration && @outgoing.nil?
+        !looping? && @time >= active.duration && @outgoing.nil? && @outgoing_clip.nil?
       else
         false
       end
@@ -89,7 +111,10 @@ module Garnet::Model
     # Samples the current pose, blending an outgoing fade.
     def pose : Pose
       current = asset.pose(@time, clip: clip)
-      if outgoing = @outgoing
+      if out_clip = @outgoing_clip
+        outgoing = asset.pose(@outgoing_time, clip: out_clip)
+        outgoing.blend(current, (@fade_elapsed / @fade_duration).to_f32)
+      elsif outgoing = @outgoing
         outgoing.blend(current, (@fade_elapsed / @fade_duration).to_f32)
       else
         current
