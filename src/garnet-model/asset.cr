@@ -55,8 +55,21 @@ module Garnet::Model
     end
   end
 
+  # One mesh detail level for a `Primitive` (LOD0 is full fidelity, higher indices are coarser).
+  record LODLevel, mesh : G::Mesh3D, min_screen_fraction : Float32 = 0_f32, error : Float32 = 0_f32, ratio : Float32 = 1_f32
+
   record Primitive, mesh : G::Mesh3D, material : G::Material3D = G::Material3D.new,
-    name : String? = nil, weights : Weights? = nil, morph : MorphSet? = nil, surface_inputs : SurfaceInputs? = nil
+    name : String? = nil, weights : Weights? = nil, morph : MorphSet? = nil, surface_inputs : SurfaceInputs? = nil,
+    lods : Array(LODLevel) = [] of LODLevel do
+    def has_lods? : Bool
+      @lods.size > 1
+    end
+
+    def lod_mesh(level : Int32) : G::Mesh3D
+      return @mesh if @lods.empty? || level <= 0
+      @lods[level.clamp(0, @lods.size - 1)].mesh
+    end
+  end
 
   class Skin
     @joints : Array(Int32)
