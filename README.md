@@ -53,3 +53,8 @@ For manual publication and scheduled ECS playback, see the optional [model scene
 - **Masked blending:** `pose.blend(other, amount, asset.bone_mask({"arm_r" => 1.0_f32}))` blends selected joints independently.
 - **IK solvers (`Garnet::Model::IK`):** `IK.two_bone(pose, root, mid, effector, target, pole: ...)` for limbs, `IK.fabrik(pose, chain, target)` for arbitrary joint chains, and `IK.aim(pose, node, target)` for look-at / turret targeting.
 - **Graph playback (`Garnet::Model::GraphPlayer`):** evaluates a multi-layer `Garnet::Animation::AnimationGraph` (1D/2D blend spaces, state transitions, bone masks, events), extracts per-step `RootMotionDelta` while optionally stripping root translation from the pose, and applies IK constraints.
+
+## Automatic LOD Chains
+
+- `Asset#with_lods(settings = LODSettings.new)` non-destructively generates UV-seam-safe QEM `LODLevel` chains for static primitives above `min_triangles` while leaving skinned and morphed primitives untouched.
+- `Pose#lod_draws(level)` and `Pose#lod_chain` emit multi-tier draws preserving node transforms, materials, PBR maps, and tangent frames for scene-level LOD extraction.
