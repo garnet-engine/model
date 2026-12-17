@@ -111,8 +111,8 @@ module Garnet::Model
     private def evaluate_raw_pose(evals : Array(Animation::LayerEvaluation)) : Pose
       return @rest_pose if evals.empty?
 
-      result = sample_layer(evals.first)
-      evals[1..].each do |layer_eval|
+      result = @rest_pose
+      evals.each do |layer_eval|
         next if layer_eval.weight <= 0_f32
         layer_pose = sample_layer(layer_eval)
         if layer_eval.additive
@@ -122,7 +122,7 @@ module Garnet::Model
           resolved_mask = @asset.bone_mask(mask.weights)
           result = result.blend(layer_pose, layer_eval.weight, resolved_mask)
         else
-          result = result.blend(layer_pose, layer_eval.weight)
+          result = layer_eval.weight == 1_f32 ? layer_pose : result.blend(layer_pose, layer_eval.weight)
         end
       end
       result

@@ -138,6 +138,19 @@ describe Garnet::Model::GraphPlayer do
     wrapped.translation.z.should be_close(2.4_f32, 0.05_f32)
   end
 
+  it "respects weight and bone masks even on the first layer" do
+    asset = make_chain_asset
+    [0_f32, 0.5_f32, 1_f32].each do |weight|
+      layer = Garnet::Animation::GraphLayer.new("base", "walk", [
+        Garnet::Animation::StateNode.new("walk", Garnet::Animation::StateMotion.clip("walk")),
+      ], weight: weight, mask: Garnet::Animation::BoneMask.new("partial", {"root" => 0.5_f32}))
+      graph = Garnet::Animation::AnimationGraph.new([] of Garnet::Animation::ParameterDef, [layer])
+      player = Garnet::Model::GraphPlayer.new(asset, graph)
+      player.advance(0.5.seconds)
+      player.pose.joint_position(0).z.should be_close(weight * 0.5_f32, 0.001_f32)
+    end
+  end
+
   it "applies additive layers relative to rest pose instead of overwriting the base layer" do
     asset = make_chain_asset
     base = Garnet::Animation::GraphLayer.new("base", "walk", [
