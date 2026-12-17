@@ -58,3 +58,5 @@ For manual publication and scheduled ECS playback, see the optional [model scene
 
 - `Asset#with_lods(settings = LODSettings.new)` non-destructively generates UV-seam-safe QEM `LODLevel` chains for static primitives above `min_triangles` while leaving skinned and morphed primitives untouched.
 - `Pose#lod_draws(level)` and `Pose#lod_chain` emit multi-tier draws preserving node transforms, materials, PBR maps, and tangent frames for scene-level LOD extraction.
+
+GraphPlayer starts from the bind pose. The first layer follows the same weight, additive and bone mask rules as subsequent layers.
