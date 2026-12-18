@@ -70,3 +70,20 @@ an optional base pose and a mirror flag. Supply the left/right mapping when
 mirroring between limbs. Duplicate joint names are ambiguous and rejected.
 Asset.bake_poses builds translation, rotation and scale channels from timed
 poses. Asset.trajectory samples a chosen joint along a clip.
+
+### Authoring skeletal clips
+
+`RigMotion.new(asset)` addresses unique named TRS nodes. Use `key` to write
+ordinary property keys, `pose` to sample, and `bake` to convert an imported
+take or solved motion into reduced FK channels. The source asset is immutable.
+Pass these clips to `GraphPlayer.new(asset, graph, motions: clips)` to mix
+them with imported takes. Hosts with a graph clock can pass the evaluated
+layers to `evaluate_raw_pose`.
+
+Channels use `$rig/field/joint`. Move, turn (rotation vector in degrees) and
+scale are offsets from bind. Two-bone IK, FABRIK, pole and aim points use
+model coordinates. Key weight to release a planted hand or foot, length to
+choose a FABRIK chain, and limit to cap bind-relative turn. IK follows track
+order. Parent constraints use `RigMotion.parent_field(source)` and a local
+offset in the source frame. They follow solved joints in dependency order,
+rejecting cycles and conflicting solvers. Matrix-only nodes are read-only.
