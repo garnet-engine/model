@@ -1,6 +1,7 @@
 require "garnet-animation"
 require "./asset"
 require "./ik"
+require "./rig_motion"
 
 module Garnet::Model
   # Extracted per-step root motion delta in model-local space.
@@ -33,6 +34,7 @@ module Garnet::Model
     getter last_root_motion : RootMotionDelta = RootMotionDelta.new
 
     @clips_by_name : Hash(String, Clip)
+    @rig : RigMotion?
     @rest_pose : Pose
     @cached_raw_pose : Pose? = nil
     @prev_base_state : String? = nil
@@ -41,7 +43,8 @@ module Garnet::Model
     @prev_root_rot : M::Quaternion? = nil
 
     def initialize(@asset : Asset, @graph : Animation::AnimationGraph, *,
-                   @root_motion_node : Int32? = nil)
+                   @root_motion_node : Int32? = nil,
+                   @motions = {} of String => Animation::PropertyClip, animation_set : String? = nil)
       @clips_by_name = {} of String => Clip
       durations = {} of String => Float64
       @asset.clips.each do |clip|
@@ -51,7 +54,7 @@ module Garnet::Model
         end
       end
       @rest_pose = @asset.pose
-      @evaluator = Animation::GraphEvaluator.new(@graph, durations)
+      @evaluator = Animation::GraphEvaluator.new(@graph, durations, clips: @motions, animation_set: animation_set)
       seed_root_motion
     end
 
@@ -108,17 +111,20 @@ module Garnet::Model
       apply_ik(current)
     end
 
-    private def evaluate_raw_pose(evals : Array(Animation::LayerEvaluation)) : Pose
+    # Reuse the same layer sampler when an editor or ECS animator owns the clock.
+    def evaluate_raw_pose(evals : Array(Animation::LayerEvaluation)) : Pose
       return @rest_pose if evals.empty?
 
       result = @rest_pose
       evals.each do |layer_eval|
         next if layer_eval.weight <= 0_f32
         layer_pose = sample_layer(layer_eval)
+        mask = layer_eval.mask
+        mask = nil if mask && !mask.weights.empty? && mask.weights.keys.all?(&.starts_with?("property:"))
         if layer_eval.additive
-          resolved_mask = layer_eval.mask.try { |mask| @asset.bone_mask(mask.weights) }
+          resolved_mask = mask.try { |entry| @asset.bone_mask(entry.weights) }
           result = result.blend_additive(layer_pose, @rest_pose, layer_eval.weight, resolved_mask)
-        elsif mask = layer_eval.mask
+        elsif mask
           resolved_mask = @asset.bone_mask(mask.weights)
           result = result.blend(layer_pose, layer_eval.weight, resolved_mask)
         else
@@ -144,8 +150,7 @@ module Garnet::Model
       acc_weight = 0_f32
       samples.each do |sample|
         next if sample.weight <= 0_f32
-        clip = @clips_by_name[sample.clip]?
-        sampled = clip ? @asset.pose(sample.time.seconds, clip: clip, loop: sample.looping) : @asset.pose
+        sampled = sampled_pose(sample.clip, sample.time, sample.looping)
         if prev = acc
           total = acc_weight + sample.weight
           acc = prev.blend(sampled, sample.weight / total)
@@ -156,6 +161,16 @@ module Garnet::Model
         end
       end
       acc || @asset.pose
+    end
+
+    private def sampled_pose(name, time, looping = false)
+      if (motion = @motions[name]?) && RigMotion.rigged?(motion)
+        (@rig ||= RigMotion.new(@asset)).pose(motion, time)
+      elsif clip = @clips_by_name[name]?
+        @asset.pose(time.seconds, clip: clip, loop: looping)
+      else
+        @rest_pose
+      end
     end
 
     private def apply_ik(pose : Pose) : Pose
@@ -248,17 +263,17 @@ module Garnet::Model
 
     private def sample_root_motion_delta(root_idx : Int32, sample : Animation::ClipSample) : Tuple(M::Vec3, M::Quaternion)?
       return if sample.weight <= 0_f32
-      clip = @clips_by_name[sample.clip]? || return
+      duration = @motions[sample.clip]?.try(&.duration) || @clips_by_name[sample.clip]?.try(&.duration.total_seconds) || return
       prev_t = @prev_samples[sample.clip]? || return
-      return if clip.duration.total_seconds <= 0.0
+      return if duration <= 0.0
 
-      prev_trs = @asset.pose(prev_t.seconds, clip: clip, loop: false).local_transform(root_idx)
-      curr_trs = @asset.pose(sample.time.seconds, clip: clip, loop: false).local_transform(root_idx)
+      prev_trs = sampled_pose(sample.clip, prev_t).local_transform(root_idx)
+      curr_trs = sampled_pose(sample.clip, sample.time).local_transform(root_idx)
       return unless prev_trs.is_a?(M::Transform3D) && curr_trs.is_a?(M::Transform3D)
 
       if sample.looping && sample.time < prev_t
-        start_trs = @asset.pose(Time::Span.zero, clip: clip, loop: false).local_transform(root_idx)
-        end_trs = @asset.pose(clip.duration, clip: clip, loop: false).local_transform(root_idx)
+        start_trs = sampled_pose(sample.clip, 0.0).local_transform(root_idx)
+        end_trs = sampled_pose(sample.clip, duration).local_transform(root_idx)
         return unless start_trs.is_a?(M::Transform3D) && end_trs.is_a?(M::Transform3D)
         pos = (end_trs.position - prev_trs.position) + (curr_trs.position - start_trs.position)
         rot = (end_trs.orientation * prev_trs.orientation.conjugate) *
