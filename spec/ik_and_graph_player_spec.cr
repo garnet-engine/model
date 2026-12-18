@@ -194,3 +194,27 @@ describe Garnet::Model::GraphPlayer do
     local.orientation.w.should be_close(1.0_f32, 1e-4_f32)
   end
 end
+
+describe Garnet::Model::PoseLibrary do
+  it "transfers named poses relative to the target bind pose, mirrors and bakes them" do
+    asset = make_chain_asset
+    rest = asset.pose
+    delta = Garnet::Math::Transform3D.new(Garnet::Math::Vec3.new(1, 1, 0),
+      Garnet::Math::Quaternion.axis_angle(Garnet::Math::Vec3.new(0, 0, 1), 0.5_f32))
+    edited = rest.with_joint(2, delta)
+    rest.branch_mask(2).keys.should eq([2, 3])
+    library = Garnet::Model::PoseLibrary.new
+    library.capture("reach", edited, Set{"lower"})
+    saved = Garnet::Model::PoseLibrary.from_json(library.to_json).poses["reach"]
+    target = Garnet::Model::Asset.new([Garnet::Model::Node.new("arm", nil, transform: Garnet::Math::Transform3D.new(Garnet::Math::Vec3.new(0, 3, 0)))])
+    mirrored = saved.apply(target, mapping: {"lower" => "arm"}, mirror: true)
+    mirrored.joint_position(0).should eq(Garnet::Math::Vec3.new(-1, 3, 0))
+    mirrored.local_transform(0).as(Garnet::Math::Transform3D).orientation.z.should be < 0
+    expect_raises(ArgumentError, /Missing joint/) { saved.apply(target) }
+    clip = asset.bake_poses("reach", {0.seconds => rest, 1.second => saved.apply(asset)})
+    clip.channels.size.should eq(2)
+    asset.trajectory(clip, 2, 2)[1].x.should be_close(0.5_f32, 0.001_f32)
+    asset.pose(1.second, clip: clip).joint_position(3).x.should be_close(edited.joint_position(3).x, 0.001_f32)
+    rest.joint_position(2).x.should eq(0)
+  end
+end

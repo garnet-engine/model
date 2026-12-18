@@ -60,3 +60,13 @@ For manual publication and scheduled ECS playback, see the optional [model scene
 - `Pose#lod_draws(level)` and `Pose#lod_chain` emit multi-tier draws preserving node transforms, materials, PBR maps, and tangent frames for scene-level LOD extraction.
 
 GraphPlayer starts from the bind pose. The first layer follows the same weight, additive and bone mask rules as subsequent layers.
+
+### Editing poses
+
+Use `Pose#with_joint` to replace a local transform and `branch_mask` to
+select descendants. PoseLibrary saves named rest-relative poses as JSON.
+RigPose.apply accepts a source-to-target joint name mapping, a distance scale,
+an optional base pose and a mirror flag. Supply the left/right mapping when
+mirroring between limbs. Duplicate joint names are ambiguous and rejected.
+Asset.bake_poses builds translation, rotation and scale channels from timed
+poses. Asset.trajectory samples a chosen joint along a clip.
