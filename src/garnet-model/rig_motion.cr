@@ -170,7 +170,7 @@ module Garnet::Model
 
     # Bake into ordinary clip channels. The imported asset stays immutable.
     def bake(clip : A::PropertyClip, source : Clip? = nil, *, rate : Float64 = clip.frame_rate,
-             tolerance : Float64 = 1e-5, & : Pose -> Pose) : A::PropertyClip
+             tolerance : Float64 = 1e-5, destination : RigMotion = self, & : Pose -> Pose) : A::PropertyClip
       duration = source ? source.duration.total_seconds : clip.duration
       raise ArgumentError.new("Invalid bake range") unless rate.in?(1.0..1000.0) && duration > 0 && duration * rate <= 100_000
       raise ArgumentError.new("Invalid tolerance") unless tolerance.finite? && tolerance >= 0
@@ -180,7 +180,7 @@ module Garnet::Model
       (0..count).each do |step|
         time = step == count ? duration : step / rate
         sample = source ? asset.pose(time.seconds, clip: source) : pose(clip, time)
-        collect_frame(samples, turns, yield(sample), time)
+        destination.collect_frame(samples, turns, yield(sample), time)
       end
       raise ArgumentError.new("Unlink driven rig channels before baking") if clip.links.any? { |link| ([link.source, link.target] + link.inputs.values).any?(&.starts_with?(PREFIX)) }
       kept = clip.tracks.reject(&.path.starts_with?(PREFIX))
@@ -202,7 +202,7 @@ module Garnet::Model
       {"move" => M::Vec3.new(*delta.position), "turn" => turn, "scale" => M::Vec3.new(*delta.scale)}
     end
 
-    private def collect_frame(samples, turns, pose, time)
+    protected def collect_frame(samples, turns, pose, time)
       joints.each do |name, index|
         channels = parts(pose, index, turns[name]?)
         turns[name] = channels["turn"]
