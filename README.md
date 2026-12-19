@@ -87,3 +87,5 @@ choose a FABRIK chain, and limit to cap bind-relative turn. IK follows track
 order. Parent constraints use `RigMotion.parent_field(source)` and a local
 offset in the source frame. They follow solved joints in dependency order,
 rejecting cycles and conflicting solvers. Matrix-only nodes are read-only.
+
+For cross-skeleton baking, pass `destination: target_rig` to the block form of `RigMotion#bake`. Return a pose on that rig for each source sample. Recorded channels use the destination skeleton’s names, order and rest transforms.

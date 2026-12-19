@@ -43,6 +43,17 @@ describe RM do
 end
 
 describe "Rig bake and playback" do
+  it "samples source controls but records the destination joint order and names" do
+    rig = sample_rig
+    target = RM.new(Garnet::Model::Asset.new([Garnet::Model::Node.new("base", nil)]))
+    clip = rig.key(RA::PropertyClip.new("gesture", 1.0), 0.0, "hand", "move", [2.0, 0.0, 0.0])
+    result = rig.bake(clip, destination: target) do |pose|
+      Garnet::Model::RigPose.capture(pose, Set{"hand"}).apply(target.asset, mapping: {"hand" => "base"})
+    end
+    result.tracks.map(&.path).should eq(["$rig/move/base"])
+    target.pose(result, 0.5).joint_position(0).x.should eq(2)
+  end
+
   it "extracts an imported take without changing the source, reduces linear keys and plays through a masked controller" do
     rig = sample_rig
     take = Garnet::Model::Clip.new("wave", [
